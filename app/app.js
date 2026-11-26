@@ -419,6 +419,7 @@ function viewOverview(t){
   ${(t.notes||[]).length?`<div class="section-head"><h2>Good to know</h2></div><div class="grid cols-2">${t.notes.map(n=>`<div class="card"><h3>${esc(n.title)}</h3><p style="margin:0">${esc(n.body)}</p></div>`).join("")}</div>`:""}
   ${(t.links||[]).filter(l=>!(liveOn(t)&&/umferdin|vedur\.is|safetravel/i.test(l.url))).length?`<div class="row" style="margin-top:14px">${t.links.filter(l=>!(liveOn(t)&&/umferdin|vedur\.is|safetravel/i.test(l.url))).map(l=>`<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title)}</a>`).join("")}</div>`:""}
   ${getAroundBlock(t)}
+  ${appsBlock(t)}
   <div class="section-head"><h2>Share and offline</h2></div>
   <p class="small" style="margin:0 0 8px"><strong>Share trip story</strong> sends a link showing what you did and where you went: the days, the places and a map. Nothing else goes in it: no bookings, addresses, references, costs, expenses or people. To plan together, add people with their emails instead (People, above).</p>
   <div class="row"><button class="btn primary" data-share-link>Share trip story</button><button class="btn" data-go="offline">Offline maps</button></div>
@@ -1216,6 +1217,7 @@ Rules:
 - Put nice-to-haves in "extras" ([{"id","title","when","date","time","notes","url"}]) or mark bookings "status":"optional", not in the days.
 - Include a packing "checklist", local "notes" (emergency number, driving and safety tips) and useful "links".
 - Add "getaround": one entry per town or city we stay in, with how to get from the airport or station ("fromAirport": mode, how, mins, cost), the transport card or pass to buy ("pass"), the taxi and transport "apps" that work there, practical "tips" and scams or mistakes to "avoid". Give "lat" and "lon" for each city.
+- Add "apps": the apps worth installing before the trip (parking, transport, taxis, maps), each with "name", "kind" (e.g. "Parking"), "what" (one line), and its official "ios" (apps.apple.com) and "android" (play.google.com) store links.
 - Add "dishes": 8 to 15 dishes, sweets and drinks each place is famous for, with "what" (one line), "veg" (true or false), "city", and "where": 1 to 3 well-reviewed places to eat it, each with real "lat", "lon", "why" and "price" (€ to €€€€). Prefer places near our stops.`;
 function planBlock(){
   return `<div class="grid cols-3 plan">
@@ -1662,7 +1664,7 @@ function liveSummary(t){
    - Wikidata (structured facts behind Wikipedia): sights by type, photos, and how widely each is covered online
    Tripadvisor has no open feed, so it stays as a link on every place. */
 const WV="https://en.wikivoyage.org/w/api.php", WD="https://query.wikidata.org/sparql", WDAPI="https://www.wikidata.org/w/api.php";
-const APP_VERSION="2.22.0"; // keep in step with VERSION in sw.js
+const APP_VERSION="2.23.0"; // keep in step with VERSION in sw.js
 let COUNTRIES=null, ITINS=null;
 async function countries(){ if(COUNTRIES) return COUNTRIES; try{ COUNTRIES=await (await fetch("data/countries.json")).json(); }catch(e){ COUNTRIES=[]; } return COUNTRIES; }
 function countryByName(name){ const n=String(name||"").trim().toLowerCase(); return (COUNTRIES||[]).find(c=>c.name.toLowerCase()===n||c.wv.toLowerCase()===n)||null; }
@@ -2341,6 +2343,32 @@ async function ensureLocal(t){
     try{ LOC.guides[city.page]=await cityGuide(city.page); }catch(e){ LOC.guides[city.page]={error:"Couldn't reach Wikivoyage just now."}; } render(); }
 }
 function retryLocal(t){ LOC.started[t.id]=false; Object.keys(LOC.guides).forEach(k=>{ if(LOC.guides[k].error) delete LOC.guides[k]; }); Object.keys(LOC.dishes).forEach(k=>{ if(LOC.dishes[k].error) delete LOC.dishes[k]; }); ensureLocal(t); }
+
+/* ---- Apps to install (Overview) ----
+   Built-in picks per country (data/apps.json, e.g. Iceland's parking apps) plus any "apps" the trip
+   file lists: [{name, kind, what, ios, android, web}]. Only https links are shown. */
+let APPS=null, APPS_LOADING=false;
+function loadApps(){ if(APPS||APPS_LOADING) return; APPS_LOADING=true;
+  Promise.all([fetch("data/apps.json").then(r=>r.json()).catch(()=>({})), countries()]).then(([j])=>{ APPS=j||{}; render(); }); }
+function safeUrl(u){ return /^https:\/\//i.test(String(u||""))? String(u) : ""; }
+function tripApps(t){
+  if(!APPS){ loadApps(); }
+  const c=countryByName(t.region), out=[], seen={};
+  const add=a=>{ if(!a||!a.name) return; const k=String(a.name).toLowerCase(); const x={name:String(a.name),kind:String(a.kind||""),what:String(a.what||""),ios:safeUrl(a.ios),android:safeUrl(a.android),web:safeUrl(a.web||a.url)};
+    if(seen[k]!=null) out[seen[k]]=Object.assign(out[seen[k]],Object.fromEntries(Object.entries(x).filter(([,v])=>v))); else { seen[k]=out.length; out.push(x); } };
+  ((APPS&&c&&APPS[c.iso])||[]).forEach(add);
+  (Array.isArray(t.apps)?t.apps:[]).forEach(add);
+  return out;
+}
+function appsBlock(t){
+  const list=tripApps(t); if(!list.length) return "";
+  return `<div class="section-head"><h2>Apps to install</h2><span class="small muted">Set them up at home, with your card, before you need them</span></div>
+    <div class="grid cols-2">${list.map(a=>`<div class="card app-card">
+      <div class="spread"><h3>${esc(a.name)}</h3>${a.kind?`<span class="small muted">${esc(a.kind)}</span>`:""}</div>
+      ${a.what?`<p class="small" style="margin:4px 0 10px">${esc(a.what)}</p>`:""}
+      <div class="row">${a.ios?`<a class="btn sm" href="${esc(a.ios)}" target="_blank" rel="noopener">App Store</a>`:""}${a.android?`<a class="btn sm" href="${esc(a.android)}" target="_blank" rel="noopener">Google Play</a>`:""}${a.web?`<a class="btn sm" href="${esc(a.web)}" target="_blank" rel="noopener">Website</a>`:""}</div>
+    </div>`).join("")}</div>`;
+}
 
 /* ---- Getting around (Overview) ---- */
 const MODE_ICON={metro:"🚇",subway:"🚇",train:"🚆",rail:"🚆",tram:"🚋",bus:"🚌",taxi:"🚕",uber:"🚕",ride:"🚕",walk:"🚶",ferry:"⛴️",boat:"⛴️",car:"🚗",drive:"🚗",bike:"🚲",shuttle:"🚐",flight:"✈️"};

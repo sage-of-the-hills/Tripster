@@ -1,0 +1,21 @@
+{
+  "_about": "Apps worth installing before a trip, by country (ISO code). Tripster shows them under 'Apps to install' on the trip overview. Only official store pages.",
+  "IS": [
+    {
+      "name": "Parka",
+      "kind": "Parking",
+      "what": "Pays for parking in Reykjavík and at the camera-checked car parks of national parks and nature sites, such as Þingvellir and Skaftafell. Add the hire car's number plate when you collect it, and remove it when you return the car.",
+      "ios": "https://apps.apple.com/app/id1473139377",
+      "android": "https://play.google.com/store/apps/details?id=is.parka.parka",
+      "web": "https://parka.is"
+    },
+    {
+      "name": "EasyPark",
+      "kind": "Parking",
+      "what": "Pays for street parking in every Reykjavík zone and in the city's parking garages; you can extend your time from your phone. Remove the hire car from the app at the end of the trip.",
+      "ios": "https://apps.apple.com/app/id449594317",
+      "android": "https://play.google.com/store/apps/details?id=net.easypark.android",
+      "web": "https://www.easypark.com"
+    }
+  ]
+}
