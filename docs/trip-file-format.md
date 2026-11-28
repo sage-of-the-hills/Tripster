@@ -99,6 +99,25 @@ What to eat and where. Shown in Explore under *Eat like a local*, ahead of the c
 
 `kind` is `dish`, `sweet`, `drink` or `cheese`. `veg` hides the dish when *Hide meat and fish* is on. Each place in `where` with `lat`/`lon` shows how far it is from that day's stops and gets an *Add to a day* button.
 
+## services
+
+Fuel stations, supermarkets and places to eat along the route. On each day's map they show as coloured dots (orange fuel, green groceries, purple food) that you can switch on and off, with a list under the map in driving order and a warning when the longest stretch without fuel is 60 km or more.
+
+Tripster also looks up the same kinds of places along each day's road from OpenStreetMap and keeps them on the device, so they work without signal once *Save maps for offline* has run. Your own entries are marked *Trip pick* and win over a nearby OpenStreetMap match.
+
+```json
+"servicesNote": "Holiday hours: many shops close early on 24 and 31 Dec.",
+"services": [
+  { "kind": "fuel", "name": "N1 Vík", "lat": 63.4178, "lon": -19.0013,
+    "hours": "24/7 pumps", "note": "Last fuel for 70 km", "days": ["2026-12-29"] },
+  { "kind": "grocery", "name": "Krónan Vík", "lat": 63.4175, "lon": -18.9991, "hours": "09:00–21:00" },
+  { "kind": "food", "name": "Halldórskaffi", "lat": 63.4176, "lon": -19.0140,
+    "cuisine": "Icelandic", "url": "https://www.halldorskaffi.is/" }
+]
+```
+
+`kind` is `fuel`, `grocery` or `food`. Optional: `hours`, `note`, `brand`, `cuisine`, `url`, `phone`, and `days` (the dates it shows on). Without `days`, an entry shows on any day whose road passes within 2 km of it.
+
 ## checklist, notes, links
 
 ```json

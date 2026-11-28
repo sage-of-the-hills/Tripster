@@ -83,13 +83,14 @@ function projector(t){
   const mN=merc(n), mS=merc(s), W=1600, k=W/((e-w)*Math.PI/180), H=Math.max(400,(mN-mS)*k);
   return {W,H,img:null,grid:{w,e,n,s}, p:(lat,lon)=>[ (lon-w)/(e-w)*W, (mN-merc(lat))*k ]};
 }
-function gmapsPlace(p){ return "https://www.google.com/maps/search/?api=1&query="+p.lat+"%2C"+p.lon; }
+function gmapsPlace(p){ return withAuth("https://www.google.com/maps/search/?api=1&query="+p.lat+"%2C"+p.lon); }
 function gmapsDay(t,day){
   const seq=[]; day.steps.forEach(s=>{const p=t.places[s.place]; if(p&&(!seq.length||seq[seq.length-1]!==s.place)) seq.push(s.place)});
   const ll=k=>t.places[k].lat+","+t.places[k].lon;
   if(seq.length<2) return seq.length? gmapsPlace(t.places[seq[0]]):null;
   let mid=seq.slice(1,-1); if(mid.length>8){ const step=mid.length/8; mid=Array.from({length:8},(_,i)=>mid[Math.floor(i*step)]); }
-  return "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin="+encodeURIComponent(ll(seq[0]))+"&destination="+encodeURIComponent(ll(seq[seq.length-1]))+(mid.length?"&waypoints="+encodeURIComponent(mid.map(ll).join("|")):"");
+  // the stops go in the path (not ?api=1 parameters), so they survive switching Google account inside Maps
+  return withAuth("https://www.google.com/maps/dir/"+[seq[0],...mid,seq[seq.length-1]].map(ll).join("/")+"/data=!4m2!4m1!3e0");
 }
 
 function mapSVG(t, day, pxW){
@@ -193,6 +194,7 @@ function mountDayMap(){
   const slot=$("#glslot"); if(!slot||GL.failed) return;
   if(!webglOK()){ GL.failed=true; return; }
   loadGL().then(()=>{ const s=$("#glslot"); const t=trip(); const day=t&&(t.days||[]).find(d=>d.date===S.day); if(s&&day) showDayMap(t,day,s); }).catch(()=>{});
+  { const t=trip(); const day=t&&(t.days||[]).find(d=>d.date===S.day); if(day) svcSync(t,day); }
 }
 function showDayMap(t,day,slot){
   const ml=GL.lib, box=slot.closest(".mapbox");
@@ -232,7 +234,7 @@ function drawDay(){
   if(key!==GL.key){
     GL.key=key; GL.hot=null;
     setLine(dayLine(t,day)); m.setPaintProperty("route-line","line-color",color);
-    if(!loadJSON(roadKey(t,day))) fetchRoad(t,day).then(r=>{ if(r&&GL.key===key) setLine(r); });
+    if(!loadJSON(roadKey(t,day))) fetchRoad(t,day).then(r=>{ if(r&&GL.key===key){ setLine(r); S.svcRev=(S.svcRev||0)+1; if(S.tab==="days") render(); } });
     GL.markers.forEach(mk=>mk.remove()); GL.markers=[];
     const add=(key,html,cls)=>{ const p=P[key]; const el=document.createElement("div"); el.className="glpin "+cls; el.dataset.key=key; el.innerHTML=html; GL.markers.push(new GL.lib.Marker({element:el,anchor:"center"}).setLngLat([p.lon,p.lat]).addTo(m)); };
     const pts=[];
@@ -244,9 +246,125 @@ function drawDay(){
     if(pts.length){ const b=new GL.lib.LngLatBounds(pts[0],pts[0]); pts.forEach(p=>b.extend(p)); dayLine(t,day).forEach(p=>b.extend(p));
       m.fitBounds(b,{padding:{top:45,bottom:50,left:40,right:70},maxZoom:12,animate:false}); }
   }
+  const sk=key+"|"+(S.svcRev||0)+"|"+JSON.stringify(SVC_ON);
+  if(sk!==GL.svcKey){ GL.svcKey=sk; drawSvc(t,day); }
   if(S.hot!==GL.hot){ GL.hot=S.hot;
     GL.markers.forEach(mk=>mk.getElement().classList.toggle("hot",mk.getElement().dataset.key===S.hot));
     const p=S.hot&&P[S.hot]; if(p) m.easeTo({center:[p.lon,p.lat],zoom:Math.max(m.getZoom(),11),duration:600}); }
+}
+
+
+/* ---- fuel, groceries and food along the day ----
+   Two sources: the trip file's own "services" (hand-picked, with notes, always available) and
+   OpenStreetMap places found along the day's road, fetched once and kept on the device. */
+const SVC_KIND={fuel:{label:"Fuel",icon:"⛽",color:"#D9640F"},grocery:{label:"Groceries",icon:"🛒",color:"#1B8A3A"},food:{label:"Food",icon:"🍴",color:"#7B3FA0"}};
+const SVC_ON=Object.assign({fuel:true,grocery:true,food:true},loadJSON("tp.svcon")||{});
+function svcKey(t,day){ return "tp.svc."+hashStr(straightLine(t,day).map(p=>p[0].toFixed(3)+","+p[1].toFixed(3)).join(";")); }
+function nearLine(pt,line){ // km from a [lon,lat] point to the day's line, and how far along the drive that is
+  let best=1e9, at=0, acc=0;
+  for(let i=0;i<line.length;i++){ if(i) acc+=kmLL(line[i-1],line[i]); const d=kmLL(line[i],pt); if(d<best){best=d;at=acc;} }
+  if(line.length>1) for(let i=1;i<line.length;i++){ const a=line[i-1], b=line[i], seg=kmLL(a,b); if(seg<1) continue; const n=Math.ceil(seg/0.5);
+    for(let k=1;k<n;k++){ const q=[a[0]+(b[0]-a[0])*k/n, a[1]+(b[1]-a[1])*k/n], d=kmLL(q,pt); if(d<best){best=d;} } }
+  return {d:best,at};
+}
+function dayStops(t,day){ const P=t.places||{}, seen=new Set(); return day.steps.map(s=>s.place).filter(k=>P[k]&&!P[k].waypoint&&!seen.has(k)&&seen.add(k)).map(k=>[P[k].lon,P[k].lat]); }
+function svcKind(tags){ if(tags.amenity==="fuel") return "fuel"; if(tags.shop==="supermarket"||tags.shop==="convenience") return "grocery"; if(/^(restaurant|cafe|fast_food)$/.test(tags.amenity||"")) return "food"; return null; }
+async function fetchServices(t,day,force){
+  const key=svcKey(t,day), hit=loadJSON(key);
+  if(hit&&!force&&Date.now()-hit.at<21*864e5) return hit;
+  if(!navigator.onLine) return hit;
+  const line=(await fetchRoad(t,day))||dayLine(t,day), stops=dayStops(t,day); if(!line.length) return hit;
+  let w=180,e=-180,n=-90,so=90; line.concat(stops).forEach(p=>{w=Math.min(w,p[0]);e=Math.max(e,p[0]);n=Math.max(n,p[1]);so=Math.min(so,p[1]);});
+  w-=.03;e+=.03;n+=.02;so-=.02;
+  let along;
+  if((e-w)*(n-so)<=2.5){ const bb=`(${so.toFixed(4)},${w.toFixed(4)},${n.toFixed(4)},${e.toFixed(4)})`; along=`nwr${bb}[amenity=fuel];nwr${bb}[shop~"^(supermarket|convenience)$"];`; }
+  else { let pts=[line[0]], acc=0; const step=Math.max(3,line.reduce((s,p,i)=>i?s+kmLL(line[i-1],p):0,0)/70);
+    for(let i=1;i<line.length;i++){ acc+=kmLL(line[i-1],line[i]); if(acc>=step){pts.push(line[i]);acc=0;} } pts.push(line[line.length-1]);
+    const poly=pts.map(p=>p[1].toFixed(4)+","+p[0].toFixed(4)).join(","); along=`nwr(around:1500,${poly})[amenity=fuel];nwr(around:1500,${poly})[shop~"^(supermarket|convenience)$"];`; }
+  const food=stops.slice(0,40).map(p=>`nwr(around:600,${p[1].toFixed(5)},${p[0].toFixed(5)})[amenity~"^(restaurant|cafe|fast_food)$"];`).join("");
+  try{
+    const j=await overpass(`[out:json][timeout:60];(${along}${food});out tags center;`);
+    const seen=new Set(), items=[];
+    (j.elements||[]).forEach(x=>{ const g=x.tags||{}, kind=svcKind(g); if(!kind) return; const lat=x.lat??(x.center&&x.center.lat), lon=x.lon??(x.center&&x.center.lon); if(lat==null) return;
+      const name=g.name||g.brand||(kind==="fuel"?"Fuel station":""); if(!name) return;
+      const id=kind+name+lat.toFixed(3)+lon.toFixed(3); if(seen.has(id)) return; seen.add(id);
+      const pt=[lon,lat];
+      if(kind==="food"){ if(!stops.some(s=>kmLL(s,pt)<=0.7)) return; }
+      else { const lim=g.shop==="convenience"?0.8:1.5; if(nearLine(pt,line).d>lim) return; }
+      items.push([kind,name,+lat.toFixed(5),+lon.toFixed(5),g.opening_hours||"",g.brand&&g.brand!==name?g.brand:(g.cuisine||"").replace(/;/g,", ").replace(/_/g," "),g.website||g["contact:website"]||"",g.phone||g["contact:phone"]||"",g.shop==="convenience"?1:0]); });
+    const rec={at:Date.now(),items}; saveJSON(key,rec); return rec;
+  }catch(err){ return hit; }
+}
+function daySvc(t,day){
+  const line=dayLine(t,day), stops=dayStops(t,day), out=[];
+  const onDay=s=>Array.isArray(s.days)&&s.days.length? s.days.includes(day.date) : (nearLine([s.lon,s.lat],line).d<=2||stops.some(p=>kmLL(p,[s.lon,s.lat])<=1));
+  (t.services||[]).forEach(s=>{ if(!SVC_KIND[s.kind]||!isFinite(s.lat)||!isFinite(s.lon)||!onDay(s)) return;
+    out.push({kind:s.kind,name:s.name,lat:+s.lat,lon:+s.lon,hours:s.hours||"",extra:s.brand||s.cuisine||"",url:s.url||"",phone:s.phone||"",note:s.note||"",pick:true}); });
+  const rec=loadJSON(svcKey(t,day));
+  if(rec) rec.items.forEach(a=>{ const [kind,name,lat,lon,hours,extra,url,phone,conv]=a;
+    if(out.some(o=>o.pick&&o.kind===kind&&kmLL([o.lon,o.lat],[lon,lat])<0.12)) return;
+    out.push({kind,name,lat,lon,hours,extra,url,phone,conv:!!conv}); });
+  out.forEach(o=>{ const r=nearLine([o.lon,o.lat],line); o.at=r.at; o.off=r.d; });
+  return {items:out.sort((a,b)=>a.at-b.at), fetched:rec&&rec.at};
+}
+function svcSync(t,day){ // fetch in the background, then redraw
+  const key=svcKey(t,day); if(S.svcBusy===key) return;
+  const rec=loadJSON(key); if(rec&&Date.now()-rec.at<21*864e5) return;
+  if(!navigator.onLine) return;
+  S.svcBusy=key; fetchServices(t,day).finally(()=>{ S.svcBusy=null; S.svcRev=(S.svcRev||0)+1; if(S.tab==="days") render(); });
+}
+function svcPopup(o){
+  const k=SVC_KIND[o.kind];
+  return `<div class="svcpop"><b>${k.icon} ${esc(o.name)}</b>${o.pick?` <span class="svcpick">Trip pick</span>`:""}
+    <div class="small">${esc(k.label)}${o.extra?" · "+esc(o.extra):""}${o.conv?" · small shop":""}</div>
+    ${o.hours?`<div class="small">Hours: ${esc(o.hours)}</div>`:""}${o.note?`<div class="small">${esc(o.note)}</div>`:""}
+    <div class="svclinks"><a href="${gmapsTo(o)}" target="_blank" rel="noopener">Directions</a>${o.url&&/^https?:\/\//.test(o.url)?`<a href="${esc(o.url)}" target="_blank" rel="noopener">Website</a>`:""}${o.phone?`<a href="tel:${esc(o.phone.replace(/[^+\d]/g,""))}">Call</a>`:""}</div></div>`;
+}
+function drawSvc(t,day){
+  const m=GL.map; if(!m||!GL.loaded) return;
+  const {items}=daySvc(t,day);
+  const fc={type:"FeatureCollection",features:items.filter(o=>SVC_ON[o.kind]).map((o,i)=>({type:"Feature",id:i,properties:{i,kind:o.kind,name:o.name,pick:o.pick?1:0},geometry:{type:"Point",coordinates:[o.lon,o.lat]}}))};
+  GL.svc=items.filter(o=>SVC_ON[o.kind]);
+  if(!m.getSource("svc")){
+    m.addSource("svc",{type:"geojson",data:fc});
+    const col=["match",["get","kind"],"fuel",SVC_KIND.fuel.color,"grocery",SVC_KIND.grocery.color,SVC_KIND.food.color];
+    m.addLayer({id:"svc-dot",type:"circle",source:"svc",paint:{"circle-color":col,"circle-radius":["interpolate",["linear"],["zoom"],6,["case",["==",["get","pick"],1],5,3],12,["case",["==",["get","pick"],1],8,6]],"circle-stroke-color":["case",["==",["get","pick"],1],"#13212B","#fff"],"circle-stroke-width":["case",["==",["get","pick"],1],2.5,1.5]}});
+    m.addLayer({id:"svc-label",type:"symbol",source:"svc",minzoom:11.5,layout:{"text-field":["get","name"],"text-font":["Noto Sans Regular"],"text-size":11,"text-offset":[0,1.1],"text-anchor":"top","text-optional":true},paint:{"text-color":col,"text-halo-color":"#fff","text-halo-width":1.5}});
+    m.on("click","svc-dot",ev=>{ const f=ev.features&&ev.features[0]; const o=f&&GL.svc[f.properties.i]; if(!o) return;
+      new GL.lib.Popup({closeButton:true,maxWidth:"260px",offset:8}).setLngLat([o.lon,o.lat]).setHTML(svcPopup(o)).addTo(m); });
+    m.on("mouseenter","svc-dot",()=>m.getCanvas().style.cursor="pointer"); m.on("mouseleave","svc-dot",()=>m.getCanvas().style.cursor="");
+  } else m.getSource("svc").setData(fc);
+}
+function svcBlock(t,day){
+  const {items,fetched}=daySvc(t,day), busy=S.svcBusy===svcKey(t,day);
+  const count=k=>items.filter(o=>o.kind===k).length;
+  const chips=Object.entries(SVC_KIND).map(([k,v])=>`<button class="chip svcchip" data-svc="${k}" aria-pressed="${SVC_ON[k]}" style="--c:${v.color}"><i></i>${v.icon} ${v.label} <span class="muted">${count(k)}</span></button>`).join("");
+  const fuel=items.filter(o=>o.kind==="fuel"&&o.off<=2).sort((a,b)=>a.at-b.at);
+  let gap=null; for(let i=1;i<fuel.length;i++){ const g=fuel[i].at-fuel[i-1].at; if(!gap||g>gap.km) gap={km:g,a:fuel[i-1],b:fuel[i]}; }
+  const row=o=>`<li><span class="svcd" style="background:${SVC_KIND[o.kind].color}"></span><span><strong>${esc(o.name)}</strong>${o.pick?` <span class="svcpick">Trip pick</span>`:""}${o.extra?` <span class="muted">· ${esc(o.extra)}</span>`:""}
+     <div class="small">${o.at>0.5?`About ${Math.round(o.at)} km into the drive`:"At the start"}${o.off>0.4?`, ${o.off.toFixed(1)} km off the road`:""}${o.hours?` · ${esc(o.hours)}`:""}</div>${o.note?`<div class="small">${esc(o.note)}</div>`:""}</span>
+     <a class="small" href="${gmapsTo(o)}" target="_blank" rel="noopener">Map</a></li>`;
+  const group=k=>{ const list=items.filter(o=>o.kind===k&&(k!=="grocery"||!o.conv||o.pick)); const conv=items.filter(o=>o.kind===k&&o.conv&&!o.pick);
+    return list.length||conv.length? `<h4>${SVC_KIND[k].icon} ${SVC_KIND[k].label}</h4><ol class="svclist">${list.map(row).join("")}</ol>${conv.length?`<details><summary class="small">Small shops (${conv.length})</summary><ol class="svclist">${conv.map(row).join("")}</ol></details>`:""}` : ""; };
+  return `<div class="svcbar"><div class="chips">${chips}</div>
+    <details class="svcbox"><summary><strong>Fuel, groceries and food along today's route</strong> <span class="small muted">${items.length? items.length+" places":busy?"Looking…":"Nothing found yet"}</span></summary>
+    ${gap&&gap.km>=60?`<p class="svcwarn">Longest stretch without fuel: about ${Math.round(gap.km)} km, between ${esc(gap.a.name)} and ${esc(gap.b.name)}. Fill up before it.</p>`:""}
+    ${t.servicesNote?`<p class="small">${esc(t.servicesNote)}</p>`:""}
+    ${group("fuel")}${group("grocery")}${group("food")}
+    <p class="small muted" style="margin:8px 0 4px">${fetched?`From OpenStreetMap, checked ${esc(new Date(fetched).toLocaleDateString("en-GB",{day:"numeric",month:"short"}))}. Saved on this device for use without signal.`:busy?"Looking up places along the road…":navigator.onLine?"":"Connect once to look up places along the road."} Hours can differ on holidays. <button class="linkbtn" data-svc-refresh>Refresh</button></p></details></div>`;
+}
+
+/* ---- Google Maps links that open with the account you choose ---- */
+function gAuth(){ return store.get("tp.gauth")||""; }
+function withAuth(u){ const a=gAuth(); if(!a||!/^https:\/\/www\.google\.[a-z.]+\/maps/.test(u)) return u; try{ const x=new URL(u); x.searchParams.set("authuser",a); return x.toString(); }catch(e){ return u; } }
+function gmapsTo(o){ return withAuth("https://www.google.com/maps/dir/?api=1&destination="+o.lat+"%2C"+o.lon); }
+function gAcctLabel(a){ return !a? "Browser default" : /^\d$/.test(a)? `Account ${+a+1} in your list` : a; }
+function gAcctPanel(){
+  const a=gAuth(); if(!S.gacct) return "";
+  return `<div class="card gacct"><h4 style="margin:0 0 4px">Open Google Maps links with which account?</h4>
+   <p class="small" style="margin:0 0 8px">Pick by email (most reliable), or by position in the account list you see when you tap your Google profile picture. The day's route is in the link itself, so switching account inside Google Maps afterwards keeps it too.</p>
+   <div class="chips">${["","0","1","2","3"].map(v=>`<button class="chip" data-gauth="${v}" aria-pressed="${a===v}">${esc(v===""?"Browser default":"Account "+(+v+1))}</button>`).join("")}</div>
+   <div class="row" style="margin-top:8px"><input id="gauth-email" type="email" placeholder="or type the Gmail address" value="${esc(/@/.test(a)?a:"")}" style="flex:1;min-width:200px"><button class="btn" data-gauth-email>Use this email</button></div></div>`;
 }
 
 /* ---- saving maps on the device ---- */
@@ -290,6 +408,9 @@ async function saveMaps(t){
     const stacks=new Set(); style.layers.forEach(l=>{ const f=l.layout&&l.layout["text-font"]; if(Array.isArray(f)&&f.every(x=>typeof x==="string")) stacks.add(f.join(",")); });
     stacks.forEach(st=>["0-255","256-511","8192-8447"].forEach(r=>extras.push(style.glyphs.replace("{fontstack}",st.split(",").map(encodeURIComponent).join(",")).replace("{range}",r))));
     const plan=await planMaps(t);
+    dl.phase="Saving fuel, groceries and food along the route"; paintDl();
+    for(const d of t.days||[]){ if(dl.cancel) break; await fetchServices(t,d); }
+    S.svcRev=(S.svcRev||0)+1;
     const jobs=[...extras.map(u=>({url:u})), ...plan.raster.map(u=>({url:u})), ...plan.tiles.map(k=>{ const [z,x,y]=k.split("/"); return {url:tileURL.replace("{z}",z).replace("{x}",x).replace("{y}",y), key:tileKey(z,x,y)}; })];
     dl.total=jobs.length; dl.phase="Saving maps"; paintDl();
     let i=0;
@@ -365,7 +486,7 @@ function renderNow(){
   ensureTripSub(t);
   if(!views[S.tab]) S.tab="overview";
   v.innerHTML=views[S.tab](t);
-  if(S.tab==="days"){ sizeMap(); mountDayMap(); }
+  if(S.tab==="days"){ sizeMap(); mountDayMap(); const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day); if(day) svcSync(t,day); }
   if(S.mapDl) paintDl();
   if(S.tab==="money") setTimeout(expEachText,0);
   if(S.tab==="overview"||S.tab==="explore") setTimeout(()=>ensureLocal(t),0);
@@ -441,7 +562,9 @@ function viewDays(t){
   <div class="daypicker" role="group" aria-label="Choose a day">${days.map(d=>`<button data-day="${esc(d.date)}" aria-pressed="${d.date===S.day}"><i style="background:${esc(d.color||"var(--accent)")}"></i>${esc(fmtDay(d.date,true))}</button>`).join("")}</div>
   <div class="dayview">
     <div><div class="mapbox" id="mapbox">${mapSVG(t,day)}<div class="glslot" id="glslot"></div><div class="mapnote"><span class="svgonly">Numbers follow the day's order. Stars are where you sleep. Dashed circles are maybes. Lines are simplified, not exact roads.</span><span class="glonly">${mapsStatus(t,true)}</span></div></div>
-      <div class="row" style="margin-top:10px">${link?`<a class="btn primary" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
+      ${svcBlock(t,day)}
+      <div class="row" style="margin-top:10px">${link?`<a class="btn primary" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-gacct aria-expanded="${!!S.gacct}" title="Choose which Google account opens the maps">Google account: ${esc(gAcctLabel(gAuth()))}</button><button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
+      ${gAcctPanel()}
     </div>
     <div class="card" style="padding:14px 14px 6px">
       <div class="eyebrow" style="color:${esc(day.color||"var(--accent)")}">${esc(fmtDay(day.date,true))}</div>
@@ -1217,6 +1340,7 @@ Rules:
 - Put nice-to-haves in "extras" ([{"id","title","when","date","time","notes","url"}]) or mark bookings "status":"optional", not in the days.
 - Include a packing "checklist", local "notes" (emergency number, driving and safety tips) and useful "links".
 - Add "getaround": one entry per town or city we stay in, with how to get from the airport or station ("fromAirport": mode, how, mins, cost), the transport card or pass to buy ("pass"), the taxi and transport "apps" that work there, practical "tips" and scams or mistakes to "avoid". Give "lat" and "lon" for each city.
+- Add "services": hand-picked fuel stations, supermarkets and restaurants along the route, each with "name", "kind" ("fuel", "grocery" or "food"), "lat", "lon", optional "hours", "note" (e.g. "Last fuel for 100 km") and "days" (the dates it matters).
 - Add "apps": the apps worth installing before the trip (parking, transport, taxis, maps), each with "name", "kind" (e.g. "Parking"), "what" (one line), and its official "ios" (apps.apple.com) and "android" (play.google.com) store links.
 - Add "dishes": 8 to 15 dishes, sweets and drinks each place is famous for, with "what" (one line), "veg" (true or false), "city", and "where": 1 to 3 well-reviewed places to eat it, each with real "lat", "lon", "why" and "price" (€ to €€€€). Prefer places near our stops.`;
 function planBlock(){
@@ -1664,7 +1788,7 @@ function liveSummary(t){
    - Wikidata (structured facts behind Wikipedia): sights by type, photos, and how widely each is covered online
    Tripadvisor has no open feed, so it stays as a link on every place. */
 const WV="https://en.wikivoyage.org/w/api.php", WD="https://query.wikidata.org/sparql", WDAPI="https://www.wikidata.org/w/api.php";
-const APP_VERSION="2.23.0"; // keep in step with VERSION in sw.js
+const APP_VERSION="2.24.0"; // keep in step with VERSION in sw.js
 let COUNTRIES=null, ITINS=null;
 async function countries(){ if(COUNTRIES) return COUNTRIES; try{ COUNTRIES=await (await fetch("data/countries.json")).json(); }catch(e){ COUNTRIES=[]; } return COUNTRIES; }
 function countryByName(name){ const n=String(name||"").trim().toLowerCase(); return (COUNTRIES||[]).find(c=>c.name.toLowerCase()===n||c.wv.toLowerCase()===n)||null; }
@@ -2881,6 +3005,7 @@ function go(tab){
   navMotion(dir, ()=>{ S.screen="trip"; S.tab=tab; store.set("tp.tab",tab); S.confirm=null; render(); window.scrollTo({top:0}); });
   if(tab==="weather"){ const t=trip(); if(t) ensureWx(t); }
 }
+["click","auxclick"].forEach(ev=>document.addEventListener(ev,e=>{ const a=e.target.closest&&e.target.closest('a[href*="google.com/maps"]'); if(a) a.href=withAuth(a.href); },true));
 document.addEventListener("click", async e=>{
   const el=e.target.closest("button,[data-key],label"); if(!el) return;
   if(el.hasAttribute("data-home")){ const id=S.tripId, head=S.screen==="trip"? $("#top h1") : null;
@@ -2891,6 +3016,12 @@ document.addEventListener("click", async e=>{
   if(el.dataset.filter){ S.filter=el.dataset.filter; return render(); }
   if(el.dataset.status){ const t=trip(); const list={booking:t.bookings,stay:t.stays,transport:t.transport}[el.dataset.kind]||[]; const item=list.find(x=>x.id===el.dataset.id); if(item) setStatus(el.dataset.kind,item,el.dataset.status); return; }
   if(el.dataset.open){ return openTrip(el.dataset.open,"overview"); }
+  if(el.dataset.svc){ const k=el.dataset.svc; SVC_ON[k]=!SVC_ON[k]; saveJSON("tp.svcon",SVC_ON); return render(); }
+  if(el.hasAttribute("data-svc-refresh")){ const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day); if(!day) return; if(!navigator.onLine){ toast("Connect to the internet to refresh."); return; }
+    S.svcBusy=svcKey(t,day); render(); await fetchServices(t,day,true); S.svcBusy=null; S.svcRev=(S.svcRev||0)+1; render(); toast("Updated"); return; }
+  if(el.hasAttribute("data-gacct")){ S.gacct=!S.gacct; return render(); }
+  if(el.dataset.gauth!==undefined&&el.hasAttribute("data-gauth")){ store.set("tp.gauth",el.dataset.gauth); S.gacct=false; toast("Google Maps links now open with: "+gAcctLabel(el.dataset.gauth)); return render(); }
+  if(el.hasAttribute("data-gauth-email")){ const v=($("#gauth-email").value||"").trim(); if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)){ toast("Type the full email address"); return; } store.set("tp.gauth",v); S.gacct=false; toast("Google Maps links now open with "+v); return render(); }
   if(await moreClicks(el)) return;
   if(el.dataset.save) return save(el.dataset.save);
   if(el.hasAttribute("data-install")&&S.installEvt){ S.installEvt.prompt(); try{ await S.installEvt.userChoice; }catch(err){} S.installEvt=null; render(); return; }
