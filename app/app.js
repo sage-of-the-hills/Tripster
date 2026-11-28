@@ -83,14 +83,14 @@ function projector(t){
   const mN=merc(n), mS=merc(s), W=1600, k=W/((e-w)*Math.PI/180), H=Math.max(400,(mN-mS)*k);
   return {W,H,img:null,grid:{w,e,n,s}, p:(lat,lon)=>[ (lon-w)/(e-w)*W, (mN-merc(lat))*k ]};
 }
-function gmapsPlace(p){ return withAuth("https://www.google.com/maps/search/?api=1&query="+p.lat+"%2C"+p.lon); }
+function gmapsPlace(p){ return "https://www.google.com/maps/search/?api=1&query="+p.lat+"%2C"+p.lon; }
 function gmapsDay(t,day){
   const seq=[]; day.steps.forEach(s=>{const p=t.places[s.place]; if(p&&(!seq.length||seq[seq.length-1]!==s.place)) seq.push(s.place)});
   const ll=k=>t.places[k].lat+","+t.places[k].lon;
   if(seq.length<2) return seq.length? gmapsPlace(t.places[seq[0]]):null;
   let mid=seq.slice(1,-1); if(mid.length>8){ const step=mid.length/8; mid=Array.from({length:8},(_,i)=>mid[Math.floor(i*step)]); }
   // the stops go in the path (not ?api=1 parameters), so they survive switching Google account inside Maps
-  return withAuth("https://www.google.com/maps/dir/"+[seq[0],...mid,seq[seq.length-1]].map(ll).join("/")+"/data=!4m2!4m1!3e0");
+  return "https://www.google.com/maps/dir/"+[seq[0],...mid,seq[seq.length-1]].map(ll).join("/")+"/data=!4m2!4m1!3e0";
 }
 
 function mapSVG(t, day, pxW){
@@ -354,17 +354,47 @@ function svcBlock(t,day){
     <p class="small muted" style="margin:8px 0 4px">${fetched?`From OpenStreetMap, checked ${esc(new Date(fetched).toLocaleDateString("en-GB",{day:"numeric",month:"short"}))}. Saved on this device for use without signal.`:busy?"Looking up places along the road…":navigator.onLine?"":"Connect once to look up places along the road."} Hours can differ on holidays. <button class="linkbtn" data-svc-refresh>Refresh</button></p></details></div>`;
 }
 
-/* ---- Google Maps links that open with the account you choose ---- */
-function gAuth(){ return store.get("tp.gauth")||""; }
-function withAuth(u){ const a=gAuth(); if(!a||!/^https:\/\/www\.google\.[a-z.]+\/maps/.test(u)) return u; try{ const x=new URL(u); x.searchParams.set("authuser",a); return x.toString(); }catch(e){ return u; } }
-function gmapsTo(o){ return withAuth("https://www.google.com/maps/dir/?api=1&destination="+o.lat+"%2C"+o.lon); }
-function gAcctLabel(a){ return !a? "Browser default" : /^\d$/.test(a)? `Account ${+a+1} in your list` : a; }
-function gAcctPanel(){
-  const a=gAuth(); if(!S.gacct) return "";
-  return `<div class="card gacct"><h4 style="margin:0 0 4px">Open Google Maps links with which account?</h4>
-   <p class="small" style="margin:0 0 8px">Pick by email (most reliable), or by position in the account list you see when you tap your Google profile picture. The day's route is in the link itself, so switching account inside Google Maps afterwards keeps it too.</p>
-   <div class="chips">${["","0","1","2","3"].map(v=>`<button class="chip" data-gauth="${v}" aria-pressed="${a===v}">${esc(v===""?"Browser default":"Account "+(+v+1))}</button>`).join("")}</div>
-   <div class="row" style="margin-top:8px"><input id="gauth-email" type="email" placeholder="or type the Gmail address" value="${esc(/@/.test(a)?a:"")}" style="flex:1;min-width:200px"><button class="btn" data-gauth-email>Use this email</button></div></div>`;
+/* ---- taking a day (or the whole trip) into Google Maps on any account ----
+   Google Maps can't receive a route from another app, but Google My Maps imports KML files.
+   An imported map shows in the Google Maps app under Saved > Maps, and can be shared with other accounts. */
+function gmapsTo(o){ return "https://www.google.com/maps/dir/?api=1&destination="+o.lat+"%2C"+o.lon; }
+function kmlEsc(v){ return String(v==null?"":v).replace(/[<>&'"]/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;","'":"&apos;",'"':"&quot;"}[c])); }
+function kmlColor(hex,a){ const h=/^#?[0-9a-f]{6}$/i.test(hex||"")? hex.replace("#","") : "0B5F73"; return (a||"ff")+h.slice(4,6)+h.slice(2,4)+h.slice(0,2); }
+function kmlDay(t,day){
+  const P=t.places||{}, col=day.color||"#0B5F73", sid="d"+day.date.replace(/-/g,"");
+  let n=0; const num={}, out=[];
+  day.steps.forEach(s=>{ const p=P[s.place]; if(!p||p.waypoint||num[s.place]!=null) return; num[s.place]=isStay(t,s.place)?"★":++n; });
+  Object.keys(num).forEach(k=>{ const p=P[k], steps=day.steps.filter(s=>s.place===k);
+    const desc=steps.map(s=>`${s.time?s.time+" ":""}${s.title}${s.maybe?" (maybe)":""}${s.note?"\n"+s.note:""}${s.next?"\nThen: "+s.next:""}`).join("\n\n");
+    out.push(`<Placemark><name>${kmlEsc((num[k]==="★"?"★ ":num[k]+". ")+p.name)}</name><description>${kmlEsc(desc)}</description><styleUrl>#${sid}p</styleUrl><Point><coordinates>${p.lon},${p.lat},0</coordinates></Point></Placemark>`); });
+  const line=dayLine(t,day);
+  if(line.length>1) out.push(`<Placemark><name>${kmlEsc(fmtDay(day.date,true)+" route")}</name><description>${kmlEsc(day.title)}</description><styleUrl>#${sid}l</styleUrl><LineString><tessellate>1</tessellate><coordinates>${line.map(p=>p[0]+","+p[1]+",0").join(" ")}</coordinates></LineString></Placemark>`);
+  daySvc(t,day).items.filter(o=>o.pick).forEach(o=>{ const k=SVC_KIND[o.kind];
+    out.push(`<Placemark><name>${kmlEsc(k.icon+" "+o.name)}</name><description>${kmlEsc([k.label+(o.extra?" · "+o.extra:""),o.hours&&"Hours: "+o.hours,o.note,o.url].filter(Boolean).join("\n"))}</description><styleUrl>#svc${o.kind}</styleUrl><Point><coordinates>${o.lon},${o.lat},0</coordinates></Point></Placemark>`); });
+  const styles=`<Style id="${sid}p"><IconStyle><color>${kmlColor(col)}</color><Icon><href>https://maps.google.com/mapfiles/kml/paddle/wht-blank.png</href></Icon></IconStyle></Style><Style id="${sid}l"><LineStyle><color>${kmlColor(col)}</color><width>5</width></LineStyle></Style>`;
+  return {styles, body:`<Folder><name>${kmlEsc(fmtDay(day.date,true)+": "+day.title)}</name>${out.join("")}</Folder>`};
+}
+async function exportKML(t,which){
+  const days=which==="all"? (t.days||[]) : (t.days||[]).filter(d=>d.date===which); if(!days.length) return;
+  toast("Preparing the map file…");
+  for(const d of days){ try{ await fetchRoad(t,d); }catch(e){} }
+  const parts=days.map(d=>kmlDay(t,d));
+  const svcStyles=Object.entries(SVC_KIND).map(([k,v])=>`<Style id="svc${k}"><IconStyle><color>${kmlColor(v.color)}</color><scale>0.8</scale><Icon><href>https://maps.google.com/mapfiles/kml/shapes/${k==="fuel"?"gas_stations":k==="grocery"?"grocery":"dining"}.png</href></Icon></IconStyle></Style>`).join("");
+  const name=which==="all"? t.title : t.title+" · "+fmtDay(days[0].date,true);
+  const kml=`<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${kmlEsc(name)}</name>${parts.map(p=>p.styles).join("")}${svcStyles}${parts.map(p=>p.body).join("")}</Document></kml>`;
+  const file=(t.id||"trip")+(which==="all"?"":"-"+which)+".kml";
+  const blob=new Blob([kml],{type:"application/vnd.google-earth.kml+xml"});
+  try{ const f=new File([blob],file,{type:blob.type}); if(navigator.canShare&&navigator.canShare({files:[f]})&&matchMedia("(pointer:coarse)").matches){ await navigator.share({files:[f],title:name}); return; } }catch(e){ if(e&&e.name==="AbortError") return; }
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=file; document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href); a.remove();},1500);
+  toast("Saved "+file);
+}
+function gExportPanel(t,day){
+  if(!S.gexp) return "";
+  return `<div class="card gacct"><h4 style="margin:0 0 4px">Put this trip in Google Maps, on any Google account</h4>
+   <p class="small" style="margin:0 0 8px">Download a map file, then import it into Google My Maps while signed in to the account you want. It then shows in the Google Maps app under <strong>Saved → Maps</strong>, with the stops, the road and your fuel and food picks. From My Maps you can also share it with your other accounts.</p>
+   <div class="row"><button class="btn primary" data-kml="${esc(day.date)}">${ICON.map} This day (.kml)</button><button class="btn" data-kml="all">Whole trip (.kml)</button><button class="btn" data-copy-day>Copy the day's Google Maps link</button></div>
+   <ol class="steps small" style="margin:10px 0 0"><li>On a computer, open <a href="https://www.google.com/maps/d/" target="_blank" rel="noopener">mymaps.google.com</a> and check the account (top right) is the one you want.</li><li><strong>Create a new map</strong>, then under <em>Untitled layer</em> click <strong>Import</strong> and choose the file.</li><li>For one layer per day, add a layer and import each day's file. A map holds up to 10 layers.</li><li>To share with another account: <strong>Share</strong> in My Maps, then add that email.</li><li>On the phone: Google Maps → <strong>Saved</strong> → <strong>Maps</strong>. Tap a stop for directions.</li></ol>
+   <p class="small muted" style="margin:8px 0 0">The day's link has no account in it, so you can also copy it and open it in any browser or profile signed in to another account.</p></div>`;
 }
 
 /* ---- saving maps on the device ---- */
@@ -563,8 +593,8 @@ function viewDays(t){
   <div class="dayview">
     <div><div class="mapbox" id="mapbox">${mapSVG(t,day)}<div class="glslot" id="glslot"></div><div class="mapnote"><span class="svgonly">Numbers follow the day's order. Stars are where you sleep. Dashed circles are maybes. Lines are simplified, not exact roads.</span><span class="glonly">${mapsStatus(t,true)}</span></div></div>
       ${svcBlock(t,day)}
-      <div class="row" style="margin-top:10px">${link?`<a class="btn primary" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-gacct aria-expanded="${!!S.gacct}" title="Choose which Google account opens the maps">Google account: ${esc(gAcctLabel(gAuth()))}</button><button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
-      ${gAcctPanel()}
+      <div class="row" style="margin-top:10px">${link?`<a class="btn primary" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-gexp aria-expanded="${!!S.gexp}">Export to Google Maps</button><button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
+      ${gExportPanel(t,day)}
     </div>
     <div class="card" style="padding:14px 14px 6px">
       <div class="eyebrow" style="color:${esc(day.color||"var(--accent)")}">${esc(fmtDay(day.date,true))}</div>
@@ -1788,7 +1818,7 @@ function liveSummary(t){
    - Wikidata (structured facts behind Wikipedia): sights by type, photos, and how widely each is covered online
    Tripadvisor has no open feed, so it stays as a link on every place. */
 const WV="https://en.wikivoyage.org/w/api.php", WD="https://query.wikidata.org/sparql", WDAPI="https://www.wikidata.org/w/api.php";
-const APP_VERSION="2.24.0"; // keep in step with VERSION in sw.js
+const APP_VERSION="2.25.0"; // keep in step with VERSION in sw.js
 let COUNTRIES=null, ITINS=null;
 async function countries(){ if(COUNTRIES) return COUNTRIES; try{ COUNTRIES=await (await fetch("data/countries.json")).json(); }catch(e){ COUNTRIES=[]; } return COUNTRIES; }
 function countryByName(name){ const n=String(name||"").trim().toLowerCase(); return (COUNTRIES||[]).find(c=>c.name.toLowerCase()===n||c.wv.toLowerCase()===n)||null; }
@@ -3005,7 +3035,6 @@ function go(tab){
   navMotion(dir, ()=>{ S.screen="trip"; S.tab=tab; store.set("tp.tab",tab); S.confirm=null; render(); window.scrollTo({top:0}); });
   if(tab==="weather"){ const t=trip(); if(t) ensureWx(t); }
 }
-["click","auxclick"].forEach(ev=>document.addEventListener(ev,e=>{ const a=e.target.closest&&e.target.closest('a[href*="google.com/maps"]'); if(a) a.href=withAuth(a.href); },true));
 document.addEventListener("click", async e=>{
   const el=e.target.closest("button,[data-key],label"); if(!el) return;
   if(el.hasAttribute("data-home")){ const id=S.tripId, head=S.screen==="trip"? $("#top h1") : null;
@@ -3019,9 +3048,10 @@ document.addEventListener("click", async e=>{
   if(el.dataset.svc){ const k=el.dataset.svc; SVC_ON[k]=!SVC_ON[k]; saveJSON("tp.svcon",SVC_ON); return render(); }
   if(el.hasAttribute("data-svc-refresh")){ const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day); if(!day) return; if(!navigator.onLine){ toast("Connect to the internet to refresh."); return; }
     S.svcBusy=svcKey(t,day); render(); await fetchServices(t,day,true); S.svcBusy=null; S.svcRev=(S.svcRev||0)+1; render(); toast("Updated"); return; }
-  if(el.hasAttribute("data-gacct")){ S.gacct=!S.gacct; return render(); }
-  if(el.dataset.gauth!==undefined&&el.hasAttribute("data-gauth")){ store.set("tp.gauth",el.dataset.gauth); S.gacct=false; toast("Google Maps links now open with: "+gAcctLabel(el.dataset.gauth)); return render(); }
-  if(el.hasAttribute("data-gauth-email")){ const v=($("#gauth-email").value||"").trim(); if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)){ toast("Type the full email address"); return; } store.set("tp.gauth",v); S.gacct=false; toast("Google Maps links now open with "+v); return render(); }
+  if(el.hasAttribute("data-gexp")){ S.gexp=!S.gexp; return render(); }
+  if(el.dataset.kml){ const t=trip(); if(t) await exportKML(t,el.dataset.kml); return; }
+  if(el.hasAttribute("data-copy-day")){ const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day), u=day&&gmapsDay(t,day); if(!u) return;
+    try{ if(navigator.share&&matchMedia("(pointer:coarse)").matches){ await navigator.share({title:day.title,url:u}); return; } await navigator.clipboard.writeText(u); toast("Link copied. Paste it in a browser signed in to any account."); }catch(err){ if(!err||err.name!=="AbortError") toast("Copy isn't available here."); } return; }
   if(await moreClicks(el)) return;
   if(el.dataset.save) return save(el.dataset.save);
   if(el.hasAttribute("data-install")&&S.installEvt){ S.installEvt.prompt(); try{ await S.installEvt.userChoice; }catch(err){} S.installEvt=null; render(); return; }
