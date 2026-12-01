@@ -397,6 +397,109 @@ function gExportPanel(t,day){
    <p class="small muted" style="margin:8px 0 0">The day's link has no account in it, so you can also copy it and open it in any browser or profile signed in to another account.</p></div>`;
 }
 
+
+/* ---- live map: one day full screen, with where you are right now ----
+   GPS works with no signal; the map tiles come from "Save maps for offline". */
+const LIVE={watch:null,pos:null,err:null,follow:true,me:null,wake:null,target:null,done:loadJSON("tp.livedone")||{}};
+function liveDays(t){ return t.days||[]; }
+function liveDefaultDay(t){ const today=todayISO(), d=liveDays(t); return (d.find(x=>x.date===today)||d.find(x=>x.date===S.day)||d[0]||{}).date; }
+function liveStops(t,day){
+  const P=t.places||{}, seen=new Set(), out=[]; let n=0;
+  day.steps.forEach(s=>{ const p=P[s.place]; if(!p||p.waypoint||seen.has(s.place)) return; seen.add(s.place);
+    const stay=isStay(t,s.place); out.push({key:s.place,name:p.name,lat:p.lat,lon:p.lon,time:s.time||"",title:s.title,maybe:isMaybe(day,s.place),n:stay?"★":++n}); });
+  return out;
+}
+function liveNext(t,day){
+  const stops=liveStops(t,day); if(!stops.length) return null;
+  if(LIVE.target){ const f=stops.find(s=>s.key===LIVE.target); if(f) return f; }
+  const done=LIVE.done[day.date]||{}; let last=-1;
+  stops.forEach((s,i)=>{ if(done[s.key]) last=i; });
+  // the next stop is the first one after the furthest you've reached today
+  return stops.slice(last+1).find(s=>!done[s.key]&&!(last<0&&s.n==="★"&&stops.indexOf(s)===0)) || stops[stops.length-1];
+}
+function liveDist(t,day,stop){
+  if(!LIVE.pos) return null;
+  const me=[LIVE.pos.lon,LIVE.pos.lat], to=[stop.lon,stop.lat], straight=kmLL(me,to);
+  const line=dayLine(t,day); let km=straight;
+  if(line.length>1){ const a=nearLine(me,line), b=nearLine(to,line); if(a.d<1.5&&b.d<1.5&&b.at>a.at) km=Math.max(straight,b.at-a.at+a.d+b.d); else km=straight*1.3; }
+  const speed=km<3?25:km<20?50:70;
+  return {km, min:Math.round(km/speed*60)};
+}
+function fmtKm(km){ return km<1? Math.round(km*1000/10)*10+" m" : km<10? km.toFixed(1)+" km" : Math.round(km)+" km"; }
+function fmtMin(m){ return m<60? m+" min" : Math.floor(m/60)+" h "+String(m%60).padStart(2,"0"); }
+function viewLive(t){
+  const date=S.liveDay||liveDefaultDay(t), day=liveDays(t).find(d=>d.date===date)||liveDays(t)[0];
+  if(!day) return `<div class="empty">This trip has no days yet.</div>`;
+  S.liveDay=day.date; S.day=day.date;
+  const today=todayISO();
+  return `<div class="live">
+    <div class="livebar">
+      <button class="back" data-live-close aria-label="Close the live map">${ICON.back}<span>Days</span></button>
+      <div class="livedays" role="tablist">${liveDays(t).map(d=>`<button class="chip${d.date===today?" today":""}" role="tab" data-live-day="${esc(d.date)}" aria-pressed="${d.date===day.date}">${esc(fmtDay(d.date,true))}</button>`).join("")}</div>
+      ${"wakeLock" in navigator?`<button class="chip" data-live-wake aria-pressed="${!!LIVE.wake}" title="Keep the screen on while you drive">${LIVE.wake?"Screen stays on":"Keep screen on"}</button>`:""}
+    </div>
+    <div class="mapbox livebox" id="mapbox"><div class="glslot" id="glslot"></div>
+      <div class="livectl"><button class="btn${LIVE.follow?" primary":""}" data-live-follow aria-pressed="${LIVE.follow}">${LIVE.follow?"Following you":"Follow me"}</button><button class="btn" data-live-fit>Whole day</button></div>
+    </div>
+    <div class="livepanel" id="livepanel">${livePanel(t,day)}</div>
+  </div>`;
+}
+function livePanel(t,day){
+  const stops=liveStops(t,day), next=liveNext(t,day), done=LIVE.done[day.date]||{};
+  const gps = LIVE.err? `<span class="livegps off">${esc(LIVE.err)}</span>`
+    : LIVE.pos? `<span class="livegps on">GPS ±${Math.round(LIVE.pos.acc)} m${LIVE.pos.speed!=null&&LIVE.pos.speed>1?` · ${Math.round(LIVE.pos.speed*3.6)} km/h`:""}${navigator.onLine?"":" · offline"}</span>`
+    : `<span class="livegps">Finding your location…</span>`;
+  const d=next&&liveDist(t,day,next);
+  const head = next? `<div class="livenext"><div><div class="small muted">${LIVE.target?"Going to":"Next stop"}${next.time?` · planned ${esc(next.time)}`:""}</div>
+      <strong>${esc(String(next.n))}. ${esc(next.name)}</strong>${d?`<div class="livedist">${fmtKm(d.km)} · about ${fmtMin(d.min)}</div>`:""}</div>
+      <a class="btn primary" href="${gmapsTo(next)}" target="_blank" rel="noopener">${ICON.map} Navigate</a></div>` : "";
+  const chips=stops.map(s=>{ const dd=liveDist(t,day,s); return `<button class="livestop${done[s.key]?" done":""}${next&&next.key===s.key?" on":""}" data-live-stop="${esc(s.key)}"><b>${esc(String(s.n))}</b><span>${esc(s.name)}${s.maybe?" <em>(maybe)</em>":""}</span><small>${s.time?esc(s.time):""}${dd?(s.time?" · ":"")+fmtKm(dd.km):""}</small></button>`; }).join("");
+  return `<div class="livehead">${gps}<span class="small muted">${esc(fmtDay(day.date,true))}: ${esc(day.title||"")}</span></div>${head}<div class="livestops">${chips}</div>`;
+}
+function paintLive(){ const t=trip(), el=$("#livepanel"); if(!t||!el||S.screen!=="live") return; const day=liveDays(t).find(d=>d.date===S.liveDay); if(day) el.innerHTML=livePanel(t,day); }
+function liveMe(){
+  const m=GL.map; if(!m||!GL.loaded||!LIVE.pos) return;
+  const ll=[LIVE.pos.lon,LIVE.pos.lat];
+  if(!LIVE.me){ const el=document.createElement("div"); el.className="liveme"; el.innerHTML='<i class="acc"></i><i class="dot"></i><i class="dir"></i>'; el.style.zIndex=5; LIVE.me=new GL.lib.Marker({element:el,anchor:"center",rotationAlignment:"map"}).setLngLat(ll).addTo(m); }
+  else { LIVE.me.setLngLat(ll); if(!LIVE.me.getElement().isConnected) LIVE.me.addTo(m); }
+  const el=LIVE.me.getElement(), hd=LIVE.pos.heading;
+  el.classList.toggle("hashead", hd!=null&&!isNaN(hd)&&LIVE.pos.speed>1); if(hd!=null&&!isNaN(hd)) LIVE.me.setRotation(hd);
+  const mpp=156543.03*Math.cos(LIVE.pos.lat*Math.PI/180)/Math.pow(2,m.getZoom()); el.style.setProperty("--acc",Math.min(300,Math.max(18,2*LIVE.pos.acc/mpp))+"px");
+  if(LIVE.follow) m.easeTo({center:ll,zoom:Math.max(m.getZoom(),13),duration:600});
+}
+function liveStart(){
+  if(LIVE.watch!=null||!("geolocation" in navigator)){ if(!("geolocation" in navigator)) LIVE.err="This device can't share its location."; return; }
+  LIVE.watch=navigator.geolocation.watchPosition(p=>{
+    const c=p.coords; LIVE.err=null; LIVE.pos={lat:c.latitude,lon:c.longitude,acc:c.accuracy,speed:c.speed,heading:c.heading,at:p.timestamp};
+    const t=trip(), day=t&&liveDays(t).find(d=>d.date===S.liveDay);
+    if(day){ const done=LIVE.done[day.date]=LIVE.done[day.date]||{}; liveStops(t,day).forEach(s=>{ if(kmLL([c.longitude,c.latitude],[s.lon,s.lat])<0.35){ done[s.key]=1; if(LIVE.target===s.key) LIVE.target=null; } }); saveJSON("tp.livedone",LIVE.done); }
+    liveMe(); paintLive();
+  },e=>{ LIVE.err=e.code===1?"Location is off for Tripster: allow it in your browser or phone settings.":"Can't get a GPS fix yet. Keep the phone where it can see the sky."; paintLive(); },
+  {enableHighAccuracy:true,maximumAge:3000,timeout:20000});
+}
+function liveStop(){ if(LIVE.watch!=null){ navigator.geolocation.clearWatch(LIVE.watch); LIVE.watch=null; } if(LIVE.me){ LIVE.me.remove(); LIVE.me=null; } if(LIVE.wake){ try{LIVE.wake.release();}catch(e){} LIVE.wake=null; } }
+async function liveWake(){
+  if(LIVE.wake){ try{ await LIVE.wake.release(); }catch(e){} LIVE.wake=null; return; }
+  try{ LIVE.wake=await navigator.wakeLock.request("screen"); LIVE.wake.addEventListener("release",()=>{ if(S.screen!=="live") LIVE.wake=null; }); }catch(e){ toast("This phone won't keep the screen on from here."); }
+}
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&S.screen==="live"&&LIVE.wake&&LIVE.wake.released){ LIVE.wake=null; liveWake().then(()=>render()); } });
+function mountLive(){
+  const slot=$("#glslot"); if(!slot) return;
+  if(GL.failed||!webglOK()){ GL.failed=true; slot.innerHTML=`<p class="small" style="padding:16px">This browser can't draw the live map. The stops below still show how far away they are.</p>`; liveStart(); return; }
+  const t=trip(), day=t&&liveDays(t).find(d=>d.date===S.liveDay); if(!day) return;
+  const chip=$('.livedays [aria-pressed="true"]'); if(chip) chip.scrollIntoView({inline:"center",block:"nearest"});
+  loadGL().then(()=>{ const s=$("#glslot"); if(!s) return; const fresh=!GL.map; showDayMap(t,day,s);
+    const m=GL.map; if(!m) return;
+    if(m.cooperativeGestures.isEnabled()){ GL.coopLive=true; m.cooperativeGestures.disable(); }
+    if(!GL.liveHooked){ GL.liveHooked=true; m.on("dragstart",()=>{ if(S.screen==="live"&&LIVE.follow){ LIVE.follow=false; const b=$("[data-live-follow]"); if(b){ b.classList.remove("primary"); b.setAttribute("aria-pressed","false"); b.textContent="Follow me"; } } }); m.on("load",liveMe); }
+    requestAnimationFrame(()=>{ m.resize(); liveMe(); });
+  }).catch(()=>{});
+  svcSync(t,day); liveStart();
+}
+function liveLeave(){
+  liveStop(); if(GL.map&&GL.coopLive){ GL.map.cooperativeGestures.enable(); GL.coopLive=false; }
+}
+
 /* ---- saving maps on the device ---- */
 function lon2x(lon,z){ return Math.floor((lon+180)/360*2**z); }
 function lat2y(lat,z){ const r=Math.max(-85,Math.min(85,lat))*Math.PI/180; return Math.floor((1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*2**z); }
@@ -481,6 +584,7 @@ const LOGO='<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height=
 function netPill(){ return `<span class="netpill ${navigator.onLine?"on":""}" title="${navigator.onLine?"Online":"Offline: trips, maps and saved forecasts still work"}"><i></i>${navigator.onLine?"Online":"Offline"}</span>`; }
 function renderHeader(){
   const top=$("#top"), t=trip();
+  if(S.screen==="live"){ top.innerHTML=""; return; }
   if(S.screen==="reset"){ top.innerHTML=`<div class="brandbar"><button class="back" data-home>${ICON.back}<span>Tripster</span></button>${netPill()}</div>`; return; }
   if(S.screen==="story"){ top.innerHTML=`<div class="brandbar"><button class="back" data-home>${ICON.back}<span>Tripster</span></button>${netPill()}</div>`; return; }
   if(S.screen==="record"){ top.innerHTML=`<div class="brandbar"><button class="back" data-home>${ICON.back}<span>All trips</span></button>${netPill()}</div>`; return; }
@@ -510,6 +614,8 @@ function renderNow(){
   if(S.screen==="record"){ tabs.hidden=true; document.body.classList.add("home"); v.innerHTML=viewRecord(); return; }
   if(S.screen==="story"){ tabs.hidden=true; document.body.classList.add("home"); v.innerHTML=viewStory(); return; }
   if(S.screen==="reset"){ tabs.hidden=true; document.body.classList.add("home"); v.innerHTML=viewReset(); return; }
+  if(S.screen==="live"&&t){ tabs.hidden=true; document.body.classList.add("home","livemode"); v.innerHTML=viewLive(t); mountLive(); return; }
+  document.body.classList.remove("livemode");
   if(S.screen==="home"||!t){ S.screen="home"; tabs.hidden=true; document.body.classList.add("home"); v.innerHTML=viewHome(); return; }
   tabs.hidden=false; document.body.classList.remove("home"); renderTabs();
   const views={overview:viewOverview,days:viewDays,weather:viewWeather,explore:viewExplore,bookings:viewBookings,money:viewMoney,offline:viewOffline};
@@ -593,7 +699,7 @@ function viewDays(t){
   <div class="dayview">
     <div><div class="mapbox" id="mapbox">${mapSVG(t,day)}<div class="glslot" id="glslot"></div><div class="mapnote"><span class="svgonly">Numbers follow the day's order. Stars are where you sleep. Dashed circles are maybes. Lines are simplified, not exact roads.</span><span class="glonly">${mapsStatus(t,true)}</span></div></div>
       ${svcBlock(t,day)}
-      <div class="row" style="margin-top:10px">${link?`<a class="btn primary" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-gexp aria-expanded="${!!S.gexp}">Export to Google Maps</button><button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" data-live-open>${ICON.map} Live map</button>${link?`<a class="btn" href="${link}" target="_blank" rel="noopener">${ICON.map} Open the day in Google Maps</a>`:""}<button class="btn" data-gexp aria-expanded="${!!S.gexp}">Export to Google Maps</button><button class="btn" data-go="offline">${ICON.offline} Offline maps</button></div>
       ${gExportPanel(t,day)}
     </div>
     <div class="card" style="padding:14px 14px 6px">
@@ -863,6 +969,7 @@ function daysUntil(iso){ const a=dateObj(iso), b=dateObj(todayISO()); return a&&
 function slug(s){ return String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[ðÐ]/g,"d").replace(/[þÞ]/g,"th").replace(/[æÆ]/g,"ae").replace(/[øØ]/g,"o").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,40)||"trip"; }
 function ago(iso){ if(!iso) return ""; const m=Math.round((Date.now()-new Date(iso))/6e4); if(m<1) return "just now"; if(m<60) return m+" min ago"; const h=Math.round(m/60); if(h<36) return h+" h ago"; return Math.round(h/24)+" days ago"; }
 function openTrip(id, tab){
+  if(S.screen==="live") liveLeave();
   const card=document.querySelector(`[data-open="${CSS.escape(id)}"] h3`);
   navMotion("up", ()=>{ S.tripId=id; store.set("tp.trip",id); S.screen="trip"; S.day=null; S.wxPlace=null; S.wxDate=null; S.placeResults=null; S.confirm=null; S.tab=tab||"overview"; store.set("tp.tab",S.tab); render(); window.scrollTo({top:0}); },
     card? {from:card, to:()=>$("#top h1")} : null);
@@ -1818,7 +1925,7 @@ function liveSummary(t){
    - Wikidata (structured facts behind Wikipedia): sights by type, photos, and how widely each is covered online
    Tripadvisor has no open feed, so it stays as a link on every place. */
 const WV="https://en.wikivoyage.org/w/api.php", WD="https://query.wikidata.org/sparql", WDAPI="https://www.wikidata.org/w/api.php";
-const APP_VERSION="2.25.0"; // keep in step with VERSION in sw.js
+const APP_VERSION="2.26.0"; // keep in step with VERSION in sw.js
 let COUNTRIES=null, ITINS=null;
 async function countries(){ if(COUNTRIES) return COUNTRIES; try{ COUNTRIES=await (await fetch("data/countries.json")).json(); }catch(e){ COUNTRIES=[]; } return COUNTRIES; }
 function countryByName(name){ const n=String(name||"").trim().toLowerCase(); return (COUNTRIES||[]).find(c=>c.name.toLowerCase()===n||c.wv.toLowerCase()===n)||null; }
@@ -3048,6 +3155,14 @@ document.addEventListener("click", async e=>{
   if(el.dataset.svc){ const k=el.dataset.svc; SVC_ON[k]=!SVC_ON[k]; saveJSON("tp.svcon",SVC_ON); return render(); }
   if(el.hasAttribute("data-svc-refresh")){ const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day); if(!day) return; if(!navigator.onLine){ toast("Connect to the internet to refresh."); return; }
     S.svcBusy=svcKey(t,day); render(); await fetchServices(t,day,true); S.svcBusy=null; S.svcRev=(S.svcRev||0)+1; render(); toast("Updated"); return; }
+  if(el.hasAttribute("data-live-open")){ S.liveDay=S.day; LIVE.follow=true; LIVE.target=null; S.screen="live"; render(); window.scrollTo({top:0}); return; }
+  if(el.hasAttribute("data-live-close")){ liveLeave(); S.screen="trip"; S.tab="days"; render(); return; }
+  if(el.dataset.liveDay){ S.liveDay=el.dataset.liveDay; LIVE.target=null; LIVE.follow=!!LIVE.pos; GL.key=""; render(); return; }
+  if(el.hasAttribute("data-live-follow")){ LIVE.follow=!LIVE.follow; if(LIVE.follow&&!LIVE.pos) toast("Waiting for GPS…"); liveMe(); render(); return; }
+  if(el.hasAttribute("data-live-fit")){ LIVE.follow=false; GL.key=""; render(); return; }
+  if(el.hasAttribute("data-live-wake")){ await liveWake(); render(); return; }
+  if(el.dataset.liveStop){ const t=trip(), day=t&&liveDays(t).find(d=>d.date===S.liveDay), st=day&&liveStops(t,day).find(x=>x.key===el.dataset.liveStop);
+    if(st){ LIVE.target=st.key; if(LIVE.done[day.date]) delete LIVE.done[day.date][st.key]; LIVE.follow=false; if(GL.map) GL.map.easeTo({center:[st.lon,st.lat],zoom:Math.max(GL.map.getZoom(),13)}); paintLive(); const b=$("[data-live-follow]"); if(b){ b.classList.remove("primary"); b.textContent="Follow me"; } } return; }
   if(el.hasAttribute("data-gexp")){ S.gexp=!S.gexp; return render(); }
   if(el.dataset.kml){ const t=trip(); if(t) await exportKML(t,el.dataset.kml); return; }
   if(el.hasAttribute("data-copy-day")){ const t=trip(), day=t&&(t.days||[]).find(d=>d.date===S.day), u=day&&gmapsDay(t,day); if(!u) return;
